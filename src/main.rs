@@ -45,7 +45,7 @@ fn orbital() -> Result<(), String> {
     }
     let login_cmd = args.next().ok_or("no login manager argument")?;
 
-    let config = Rc::new(Config::from_path("/ui/orbital.toml"));
+    let config = Rc::new(Config::from_path("/usr/share/ui/orbital.toml"));
     let (orbital, displays) = Orbital::open_display(&vt, &config)
         .map_err(|e| format!("could not open display, caused by: {}", e))?;
 

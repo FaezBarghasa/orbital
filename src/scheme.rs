@@ -1121,21 +1121,29 @@ impl OrbitalScheme {
                             break;
                         } else if window.title_rect().contains(event.x, event.y) {
                             break;
-                        } else if window.left_border_rect().contains(event.x, event.y) {
-                            new_cursor = CursorKind::LeftSide;
-                            break;
-                        } else if window.right_border_rect().contains(event.x, event.y) {
-                            new_cursor = CursorKind::RightSide;
-                            break;
-                        } else if window.bottom_border_rect().contains(event.x, event.y) {
-                            new_cursor = CursorKind::BottomSide;
-                            break;
-                        } else if window.bottom_left_border_rect().contains(event.x, event.y) {
-                            new_cursor = CursorKind::BottomLeftCorner;
-                            break;
-                        } else if window.bottom_right_border_rect().contains(event.x, event.y) {
-                            new_cursor = CursorKind::BottomRightCorner;
-                            break;
+                        } else {
+                            let bottom_left = window.bottom_left_border_rect().contains(event.x, event.y);
+                            let bottom_right = window.bottom_right_border_rect().contains(event.x, event.y);
+                            let left = window.left_border_rect().contains(event.x, event.y);
+                            let right = window.right_border_rect().contains(event.x, event.y);
+                            let bottom = window.bottom_border_rect().contains(event.x, event.y);
+
+                            if bottom_left {
+                                new_cursor = CursorKind::BottomLeftCorner;
+                                break;
+                            } else if bottom_right {
+                                new_cursor = CursorKind::BottomRightCorner;
+                                break;
+                            } else if left {
+                                new_cursor = CursorKind::LeftSide;
+                                break;
+                            } else if right {
+                                new_cursor = CursorKind::RightSide;
+                                break;
+                            } else if bottom {
+                                new_cursor = CursorKind::BottomSide;
+                                break;
+                            }
                         }
                     }
                 }
@@ -1390,6 +1398,33 @@ impl OrbitalScheme {
                             }
                             break;
                         } else if window
+                            .bottom_left_border_rect()
+                            .contains(self.cursor_x, self.cursor_y)
+                        {
+                            if event.left && !self.cursor_left {
+                                focus = id;
+                                self.dragging = DragMode::BottomLeftBorder(
+                                    id,
+                                    self.cursor_x - window.x,
+                                    self.cursor_y - (window.y + window.height()),
+                                    window.x + window.width(),
+                                );
+                            }
+                            break;
+                        } else if window
+                            .bottom_right_border_rect()
+                            .contains(self.cursor_x, self.cursor_y)
+                        {
+                            if event.left && !self.cursor_left {
+                                focus = id;
+                                self.dragging = DragMode::BottomRightBorder(
+                                    id,
+                                    self.cursor_x - (window.x + window.width()),
+                                    self.cursor_y - (window.y + window.height()),
+                                );
+                            }
+                            break;
+                        } else if window
                             .left_border_rect()
                             .contains(self.cursor_x, self.cursor_y)
                         {
@@ -1422,33 +1457,6 @@ impl OrbitalScheme {
                                 focus = id;
                                 self.dragging = DragMode::BottomBorder(
                                     id,
-                                    self.cursor_y - (window.y + window.height()),
-                                );
-                            }
-                            break;
-                        } else if window
-                            .bottom_left_border_rect()
-                            .contains(self.cursor_x, self.cursor_y)
-                        {
-                            if event.left && !self.cursor_left {
-                                focus = id;
-                                self.dragging = DragMode::BottomLeftBorder(
-                                    id,
-                                    self.cursor_x - window.x,
-                                    self.cursor_y - (window.y + window.height()),
-                                    window.x + window.width(),
-                                );
-                            }
-                            break;
-                        } else if window
-                            .bottom_right_border_rect()
-                            .contains(self.cursor_x, self.cursor_y)
-                        {
-                            if event.left && !self.cursor_left {
-                                focus = id;
-                                self.dragging = DragMode::BottomRightBorder(
-                                    id,
-                                    self.cursor_x - (window.x + window.width()),
                                     self.cursor_y - (window.y + window.height()),
                                 );
                             }

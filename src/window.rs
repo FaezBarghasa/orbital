@@ -61,6 +61,7 @@ pub struct Window {
 
 const TITLE_HEIGHT: i32 = 28;
 const TITLE_TEXT_HEIGHT: i32 = 16;
+const CORNER_RESIZE_SIZE: i32 = 20;
 
 impl Window {
     // TODO Consider creating Rect for the title area, max and close areas and removing a lot
@@ -139,11 +140,12 @@ impl Window {
 
     pub fn bottom_left_border_rect(&self) -> Rect {
         if self.resizable {
+            let size = CORNER_RESIZE_SIZE * self.scale;
             Rect::new(
-                self.x - 8 * self.scale,
-                self.y + self.height(),
-                8 * self.scale,
-                8 * self.scale,
+                self.x - size / 2,
+                self.y + self.height() - size / 2,
+                size,
+                size,
             )
         } else {
             Rect::new(-1, -1, 0, 0)
@@ -152,11 +154,12 @@ impl Window {
 
     pub fn bottom_right_border_rect(&self) -> Rect {
         if self.resizable {
+            let size = CORNER_RESIZE_SIZE * self.scale;
             Rect::new(
-                self.x + self.width(),
-                self.y + self.height(),
-                8 * self.scale,
-                8 * self.scale,
+                self.x + self.width() - size / 2,
+                self.y + self.height() - size / 2,
+                size,
+                size,
             )
         } else {
             Rect::new(-1, -1, 0, 0)
@@ -508,6 +511,8 @@ mod test {
             bar_highlight_color: Color::rgba(1, 2, 3, 200).into(),
             text_color: Color::rgba(1, 2, 3, 200).into(),
             text_highlight_color: Color::rgba(1, 2, 3, 200).into(),
+            scale: 1,
+            display_layout: String::default(),
         }
     }
 

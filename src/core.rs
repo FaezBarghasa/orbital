@@ -291,6 +291,8 @@ impl Orbital {
                         }
                     }
                     self.handle_after()?;
+                    #[cfg(feature = "wayland")]
+                    wayland_display.flush()?;
                 }
                 Source::DisplayHandle => {
                     self.handler.handle_display_event();
@@ -709,6 +711,9 @@ impl Orbital {
                 window.notified_read = false;
             }
         }
+
+        #[cfg(feature = "wayland")]
+        self.handle_wayland_events();
 
         self.handler.redraw();
         Ok(())

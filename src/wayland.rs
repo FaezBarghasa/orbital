@@ -1,10 +1,19 @@
 use std::{collections::HashMap, io, os::fd::AsRawFd, sync::Arc};
 
 use event::EventQueue;
-use orbclient::{Color, rect::Rect};
+use orbclient::{Color, EventOption, rect::Rect};
 use smithay::{
-    input::{Seat, SeatHandler, SeatState},
-    reexports::wayland_server::protocol::wl_shm::Format,
+    backend::input::{Axis, ButtonState, KeyState, Keycode},
+    input::{
+        Seat, SeatHandler, SeatState,
+        keyboard::{FilterResult, XkbConfig},
+        pointer::{AxisFrame, ButtonEvent, MotionEvent},
+    },
+    reexports::{
+        wayland_protocols::xdg::shell::server::xdg_toplevel,
+        wayland_server::protocol::wl_shm::Format,
+    },
+    utils::SERIAL_COUNTER,
     wayland::{
         buffer::BufferHandler,
         compositor::{
@@ -49,8 +58,10 @@ pub struct WaylandState {
     pub(crate) shm_state: ShmState,
     pub(crate) xdg_shell_state: XdgShellState,
     pub(crate) seat_state: SeatState<Orbital>,
+    pub(crate) seat: Seat<Orbital>,
     pub(crate) wl_windows: HashMap<WindowId, ToplevelSurface>,
     pub(crate) wl_callbacks: Vec<WlCallback>,
+    pub(crate) last_buttons: (bool, bool, bool),
 }
 
 pub struct WaylandDisplay {
@@ -66,7 +77,11 @@ impl WaylandDisplay {
         })?;
         let mut seat_state = SeatState::new();
         let dh = display.handle();
-        let _seat: Seat<Orbital> = seat_state.new_wl_seat(&dh, "orbital");
+        let mut seat: Seat<Orbital> = seat_state.new_wl_seat(&dh, "orbital");
+        seat.add_pointer();
+        if let Err(err) = seat.add_keyboard(XkbConfig::default(), 200, 25) {
+            eprintln!("wayland: add_keyboard failed: {err:?}");
+        }
         let state = WaylandState {
             compositor_state: CompositorState::new::<Orbital>(&dh),
             shm_state: ShmState::new::<Orbital>(&dh, vec![]),
@@ -74,12 +89,18 @@ impl WaylandDisplay {
             seat_state,
             wl_windows: HashMap::new(),
             wl_callbacks: Vec::new(),
+            seat,
+            last_buttons: (false, false, false),
         };
         let socket = ListeningSocket::bind_auto("wayland", 0..32).map_err(|e| match e {
             BindError::Io(e) => e,
             e => panic!("{}", e),
         })?;
         Ok((Self { display, socket }, state))
+    }
+
+    pub fn flush(&mut self) -> io::Result<()> {
+        self.display.flush_clients()
     }
 
     pub fn bind(&mut self, event_queue: &EventQueue<Source>) -> io::Result<()> {
@@ -266,6 +287,165 @@ smithay::delegate_shm!(Orbital);
 smithay::delegate_xdg_shell!(Orbital);
 smithay::delegate_seat!(Orbital);
 
+impl Orbital {
+    pub(crate) fn handle_wayland_events(&mut self) {
+        if self.wayland.wl_windows.is_empty() {
+            return;
+        }
+
+        let time = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u32;
+
+        let mut batch = Vec::new();
+        for (&win_id, toplevel) in &self.wayland.wl_windows {
+            if let Some(window) = self.handler.get_window_mut(win_id) {
+                if !window.events.is_empty() {
+                    let events: Vec<orbclient::Event> = window.events.drain(..).collect();
+                    batch.push((toplevel.clone(), events));
+                }
+            }
+        }
+
+        let seat = self.wayland.seat.clone();
+        let keyboard = seat.get_keyboard();
+        let pointer = seat.get_pointer();
+
+        for (toplevel, events) in batch {
+            let surface = toplevel.wl_surface().clone();
+
+            for event in events {
+                let serial = SERIAL_COUNTER.next_serial();
+                match event.to_option() {
+                    EventOption::Quit(_) => {
+                        toplevel.send_close();
+                    }
+                    EventOption::Resize(e) => {
+                        toplevel.with_pending_state(|s| {
+                            s.size = Some((e.width as i32, e.height as i32).into());
+                        });
+                        // TODO: track the serial?
+                        toplevel.send_configure();
+                    }
+                    EventOption::Key(e) => {
+                        if let Some(kb) = &keyboard {
+                            let keycode = orbital_scancode_to_xkb(e.scancode);
+                            let state = if e.pressed {
+                                KeyState::Pressed
+                            } else {
+                                KeyState::Released
+                            };
+                            kb.input::<(), _>(self, keycode, state, serial, time, |_, _, _| {
+                                FilterResult::Forward
+                            });
+                        }
+                    }
+                    EventOption::Mouse(e) => {
+                        if let Some(ptr) = &pointer {
+                            ptr.motion(
+                                self,
+                                Some((surface.clone(), (0.0, 0.0).into())),
+                                &MotionEvent {
+                                    location: (e.x as f64, e.y as f64).into(),
+                                    serial,
+                                    time,
+                                },
+                            );
+                            ptr.frame(self);
+                        }
+                    }
+                    EventOption::Button(e) => {
+                        if let Some(ptr) = &pointer {
+                            let prev = self.wayland.last_buttons;
+                            let curr = (e.left, e.middle, e.right);
+                            self.wayland.last_buttons = curr;
+
+                            // evdev: BTN_LEFT, BTN_MIDDLE, BTN_RIGHT
+                            let buttons = [
+                                (0x110u32, prev.0, curr.0),
+                                (0x112u32, prev.1, curr.1),
+                                (0x111u32, prev.2, curr.2),
+                            ];
+                            let mut changed = false;
+                            for (code, was, now) in buttons {
+                                if was != now {
+                                    changed = true;
+                                    ptr.button(
+                                        self,
+                                        &ButtonEvent {
+                                            button: code,
+                                            state: if now {
+                                                ButtonState::Pressed
+                                            } else {
+                                                ButtonState::Released
+                                            },
+                                            serial: SERIAL_COUNTER.next_serial(),
+                                            time,
+                                        },
+                                    );
+                                }
+                            }
+                            if changed {
+                                ptr.frame(self);
+                            }
+                        }
+                    }
+                    EventOption::Scroll(e) => {
+                        if let Some(ptr) = &pointer {
+                            let mut frame = AxisFrame::new(time);
+                            if e.y != 0 {
+                                frame = frame.value(Axis::Vertical, -(e.y as f64) * 15.0);
+                            }
+                            if e.x != 0 {
+                                frame = frame.value(Axis::Horizontal, (e.x as f64) * 15.0);
+                            }
+                            ptr.axis(self, frame);
+                            ptr.frame(self);
+                        }
+                    }
+                    EventOption::Focus(e) => {
+                        toplevel.with_pending_state(|state| {
+                            if e.focused {
+                                state.states.set(xdg_toplevel::State::Activated);
+                            } else {
+                                state.states.unset(xdg_toplevel::State::Activated);
+                            }
+                        });
+                        toplevel.send_configure();
+
+                        if let Some(kb) = &keyboard {
+                            let target = if e.focused {
+                                Some(surface.clone())
+                            } else {
+                                None
+                            };
+                            kb.set_focus(self, target, serial);
+                        }
+                    }
+                    EventOption::Hover(e) => {
+                        if !e.entered {
+                            if let Some(ptr) = &pointer {
+                                ptr.motion(
+                                    self,
+                                    None,
+                                    &MotionEvent {
+                                        location: (0.0, 0.0).into(),
+                                        serial,
+                                        time,
+                                    },
+                                );
+                                ptr.frame(self);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
 fn copy_shm_to_orbital(ptr: *const u8, len: usize, spec: BufferData, dst: &mut [Color]) {
     let (Ok(w), Ok(h), Ok(stride), Ok(offset)) = (
         usize::try_from(spec.width),
@@ -308,4 +488,23 @@ fn copy_shm_to_orbital(ptr: *const u8, len: usize, spec: BufferData, dst: &mut [
             px.data |= 0xFF00_0000;
         }
     }
+}
+
+// Copied from winit
+fn orbital_scancode_to_xkb(scancode: u8) -> Keycode {
+    let evdev: u32 = match scancode {
+        // TODO: maybe remap these to match evdev
+        orbclient::K_HOME => 102,
+        orbclient::K_UP => 103,
+        orbclient::K_PGUP => 104,
+        orbclient::K_LEFT => 105,
+        orbclient::K_RIGHT => 106,
+        orbclient::K_END => 107,
+        orbclient::K_DOWN => 108,
+        orbclient::K_PGDN => 109,
+        orbclient::K_DEL => 111,
+        orbclient::K_SUPER => 125,
+        other => other as u32,
+    };
+    Keycode::new(evdev + 8)
 }

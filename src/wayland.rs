@@ -9,16 +9,24 @@ use smithay::{
         keyboard::{FilterResult, XkbConfig},
         pointer::{AxisFrame, ButtonEvent, MotionEvent},
     },
+    output::{Mode, Output, PhysicalProperties, Scale, Subpixel},
     reexports::{
         wayland_protocols::xdg::shell::server::xdg_toplevel,
         wayland_server::protocol::wl_shm::Format,
     },
-    utils::SERIAL_COUNTER,
+    utils::{SERIAL_COUNTER, Transform},
     wayland::{
         buffer::BufferHandler,
         compositor::{
             BufferAssignment, CompositorClientState, CompositorHandler, CompositorState, Damage,
             SurfaceAttributes, with_states,
+        },
+        output::{OutputHandler, OutputManagerState},
+        selection::{
+            SelectionHandler,
+            data_device::{
+                ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
+            },
         },
         shell::xdg::{
             PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
@@ -57,6 +65,7 @@ pub struct WaylandState {
     pub(crate) compositor_state: CompositorState,
     pub(crate) shm_state: ShmState,
     pub(crate) xdg_shell_state: XdgShellState,
+    pub(crate) data_device_state: DataDeviceState,
     pub(crate) seat_state: SeatState<Orbital>,
     pub(crate) seat: Seat<Orbital>,
     pub(crate) wl_windows: HashMap<WindowId, ToplevelSurface>,
@@ -70,7 +79,7 @@ pub struct WaylandDisplay {
 }
 
 impl WaylandDisplay {
-    pub fn new() -> io::Result<(Self, WaylandState)> {
+    pub fn new(width: u32, height: u32, scale: u32) -> io::Result<(Self, WaylandState)> {
         let display = Display::<Orbital>::new().map_err(|e| match e {
             InitError::Io(e) => e,
             InitError::NoWaylandLib => panic!("no wayland lib"),
@@ -82,10 +91,37 @@ impl WaylandDisplay {
         if let Err(err) = seat.add_keyboard(XkbConfig::default(), 200, 25) {
             eprintln!("wayland: add_keyboard failed: {err:?}");
         }
+        {
+            // TODO: use these variables?
+            let _output_manager_state = OutputManagerState::new_with_xdg_output::<Orbital>(&dh);
+
+            let output = Output::new(
+                "orbital-0".to_string(),
+                PhysicalProperties {
+                    size: (0, 0).into(),
+                    subpixel: Subpixel::Unknown,
+                    make: "Redox".to_string(),
+                    model: "Orbital".to_string(),
+                },
+            );
+            let mode = Mode {
+                size: (width as i32, height as i32).into(),
+                refresh: 60_000,
+            };
+            output.change_current_state(
+                Some(mode),
+                Some(Transform::Normal),
+                Some(Scale::Integer(scale as i32)),
+                Some((0, 0).into()),
+            );
+            output.set_preferred(mode);
+            let _global = output.create_global::<Orbital>(&dh);
+        }
         let state = WaylandState {
             compositor_state: CompositorState::new::<Orbital>(&dh),
             shm_state: ShmState::new::<Orbital>(&dh, vec![]),
             xdg_shell_state: XdgShellState::new::<Orbital>(&dh),
+            data_device_state: DataDeviceState::new::<Orbital>(&dh),
             seat_state,
             wl_windows: HashMap::new(),
             wl_callbacks: Vec::new(),
@@ -133,6 +169,15 @@ impl WaylandDisplay {
     pub fn handle_display(&mut self, orbital: &mut Orbital) -> io::Result<()> {
         self.display.dispatch_clients(orbital)?;
         orbital.handle_after()?;
+
+        let time = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u32;
+        for cb in orbital.wayland.wl_callbacks.drain(..) {
+            cb.done(time);
+        }
+
         self.display.flush_clients()?;
         Ok(())
     }
@@ -163,21 +208,10 @@ impl CompositorHandler for Orbital {
                 .wl_callbacks
                 .extend(current.frame_callbacks.drain(..));
 
-            let damages: Vec<Rect> = current
-                .damage
-                .drain(..)
-                .map(|d| match d {
-                    Damage::Buffer(r) => {
-                        Rect::new(r.loc.x, r.loc.y, r.size.w as u32, r.size.h as u32)
-                    }
-                    Damage::Surface(r) => {
-                        Rect::new(r.loc.x, r.loc.y, r.size.w as u32, r.size.h as u32)
-                    }
-                })
-                .collect();
-
             if let Some(BufferAssignment::NewBuffer(buffer)) = current.buffer.take() {
+                let mut buf_size = None;
                 let _ = with_buffer_contents(&buffer, |ptr, len, spec| {
+                    buf_size = Some((spec.width, spec.height));
                     let _ = self.handler.handle_window_resize(
                         win_id,
                         Some(spec.width as u32),
@@ -188,6 +222,30 @@ impl CompositorHandler for Orbital {
                     }
                 });
                 buffer.release();
+
+                let damages: Vec<Rect> = if let Some((bw, bh)) = buf_size {
+                    let bounds = Rect::new(0, 0, bw as u32, bh as u32);
+                    current
+                        .damage
+                        .drain(..)
+                        .filter_map(|d| {
+                            let (x, y, dw, dh) = match d {
+                                Damage::Buffer(r) => (r.loc.x, r.loc.y, r.size.w, r.size.h),
+                                Damage::Surface(r) => (r.loc.x, r.loc.y, r.size.w, r.size.h),
+                            };
+                            let r = bounds.intersection(&Rect::new(
+                                x,
+                                y,
+                                dw.clamp(0, i32::MAX - x.max(0)) as u32,
+                                dh.clamp(0, i32::MAX - y.max(0)) as u32,
+                            ));
+                            (!r.is_empty()).then_some(r)
+                        })
+                        .collect()
+                } else {
+                    current.damage.clear();
+                    Vec::new()
+                };
 
                 let damage_opt = if damages.is_empty() {
                     None
@@ -226,8 +284,8 @@ impl XdgShellHandler for Orbital {
 
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
         if let Ok(win_id) = self
-            .handler
-            .handle_window_new(-1, -1, 640, 480, "r", String::new())
+            .handler // stubs to be replaced later by later events
+            .handle_window_new(-1, -1, 640, 480, "art", String::new())
         {
             with_states(surface.wl_surface(), |states| {
                 states.data_map.insert_if_missing(|| win_id);
@@ -282,10 +340,27 @@ impl SeatHandler for Orbital {
         &mut self.wayland.seat_state
     }
 }
+
+impl SelectionHandler for Orbital {
+    type SelectionUserData = ();
+}
+
+impl DataDeviceHandler for Orbital {
+    fn data_device_state(&self) -> &DataDeviceState {
+        &self.wayland.data_device_state
+    }
+}
+
+impl ClientDndGrabHandler for Orbital {}
+impl ServerDndGrabHandler for Orbital {}
+impl OutputHandler for Orbital {}
+
 smithay::delegate_compositor!(Orbital);
 smithay::delegate_shm!(Orbital);
 smithay::delegate_xdg_shell!(Orbital);
 smithay::delegate_seat!(Orbital);
+smithay::delegate_data_device!(Orbital);
+smithay::delegate_output!(Orbital);
 
 impl Orbital {
     pub(crate) fn handle_wayland_events(&mut self) {
@@ -321,6 +396,8 @@ impl Orbital {
                     EventOption::Quit(_) => {
                         toplevel.send_close();
                     }
+                    // TODO: resizing currently doesn't work, it looks like conflicting
+                    // with user resize, and the calculation is incorrect atleast in GTK.
                     EventOption::Resize(e) => {
                         toplevel.with_pending_state(|s| {
                             s.size = Some((e.width as i32, e.height as i32).into());
@@ -425,6 +502,7 @@ impl Orbital {
                     }
                     EventOption::Hover(e) => {
                         if !e.entered {
+                            // The motion function "take care" enter/motion/leave events
                             if let Some(ptr) = &pointer {
                                 ptr.motion(
                                     self,
@@ -483,6 +561,7 @@ fn copy_shm_to_orbital(ptr: *const u8, len: usize, spec: BufferData, dst: &mut [
         }
     }
 
+    // TODO: A way to disable window transparency flag to remove this
     if matches!(spec.format, Format::Xrgb8888) {
         for px in &mut dst[..dst_len] {
             px.data |= 0xFF00_0000;

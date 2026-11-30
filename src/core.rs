@@ -101,12 +101,15 @@ impl Orbital {
         })?;
 
         let compositor = Compositor::new(DrmHandle::from_file(display)?)?;
+        #[cfg(feature = "wayland")]
+        let rect = compositor.screen_rect();
 
         let handler =
             OrbitalScheme::new(compositor, config).map_err(|err| io::Error::other(err))?;
 
         #[cfg(feature = "wayland")]
-        let (display, wayland) = crate::wayland::WaylandDisplay::new()?;
+        let (display, wayland) =
+            crate::wayland::WaylandDisplay::new(rect.width(), rect.height(), 1)?;
 
         Ok(Orbital {
             scheme,

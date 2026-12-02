@@ -1,14 +1,14 @@
 use crate::{
-    core::{
-        Properties,
-        display::Display,
-        image::{Image, ImageAligned},
-        rect::Rect,
-    },
+    compositor::{Display, SCALE_BASELINE},
+    core::Properties,
     scheme::TilePosition,
     window_order::WindowZOrder,
 };
-use orbclient::{Color, Event, Renderer};
+use orbclient::{
+    Color, Event, Renderer, WindowFlag, WindowFlags,
+    image::{Image, ImageAligned},
+    rect::{Rect, RectAlignment, RectEdge},
+};
 use orbfont::Font;
 
 use std::cmp::{max, min};
@@ -16,41 +16,35 @@ use std::collections::VecDeque;
 
 use std::rc::Rc;
 
-// use theme::{BAR_COLOR, BAR_HIGHLIGHT_COLOR, TEXT_COLOR, TEXT_HIGHLIGHT_COLOR};
 use crate::config::Config;
 
-//TODO: move to orbclient?
-pub const ORBITAL_FLAG_ASYNC: char = 'a';
-pub const ORBITAL_FLAG_BACK: char = 'b';
-pub const ORBITAL_FLAG_FRONT: char = 'f';
-pub const ORBITAL_FLAG_HIDDEN: char = 'h';
-pub const ORBITAL_FLAG_BORDERLESS: char = 'l';
-pub const ORBITAL_FLAG_MAXIMIZED: char = 'm';
-pub const ORBITAL_FLAG_FULLSCREEN: char = 'M';
-pub const ORBITAL_FLAG_RESIZABLE: char = 'r';
-pub const ORBITAL_FLAG_TRANSPARENT: char = 't';
-pub const ORBITAL_FLAG_UNCLOSABLE: char = 'u';
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
+pub struct WindowId(pub usize);
 
 pub struct Window {
     pub x: i32,
     pub y: i32,
-    pub scale: i32,
+    pub h: u32,
+    pub w: u32,
+    pub scale: u32,
+    pub resizing: bool,
+    pub factored_scale: u32,
     pub title: String,
     pub asynchronous: bool,
-    pub borderless: bool,
+    borderless: bool,
     pub hidden: bool,
     pub resizable: bool,
-    pub transparent: bool,
+    pub scalable: bool,
+    transparent: bool,
     pub unclosable: bool,
     pub zorder: WindowZOrder,
     pub restore: Option<(Rect, TilePosition)>,
     image: ImageAligned,
+    image_shadow: ImageAligned,
     title_image: Image,
     title_image_unfocused: Image,
     pub events: VecDeque<Event>,
     pub notified_read: bool,
-    //TODO: implement better clipboard mechanism
-    pub clipboard_seek: usize,
     pub mouse_cursor: bool,
     pub mouse_grab: bool,
     pub mouse_relative: bool,
@@ -59,35 +53,40 @@ pub struct Window {
     config: Rc<Config>,
 }
 
-const TITLE_HEIGHT: i32 = 28;
-const TITLE_TEXT_HEIGHT: i32 = 16;
-const CORNER_RESIZE_SIZE: i32 = 20;
+const TITLE_HEIGHT: u32 = 28;
+const TITLE_TEXT_HEIGHT: u32 = 16;
+const BORDER_WIDTH: u32 = 8;
+const CORNER_RESIZE_SIZE: u32 = 20;
 
 impl Window {
     // TODO Consider creating Rect for the title area, max and close areas and removing a lot
     // of the inline size calculations below
-    pub fn new(x: i32, y: i32, w: i32, h: i32, scale: i32, config: Rc<Config>) -> Window {
+    pub fn new(x: i32, y: i32, w: u32, h: u32, scale: u32, config: Rc<Config>) -> Window {
         Window {
             x,
             y,
+            w,
+            h,
+            resizing: false,
             scale,
+            factored_scale: SCALE_BASELINE,
             title: String::new(),
             asynchronous: false,
             borderless: false,
             hidden: false,
             resizable: false,
             transparent: false,
+            scalable: false,
             unclosable: false,
             zorder: WindowZOrder::Normal,
             restore: None,
             // TODO: get a system constant for the page size
             image: ImageAligned::new(w, h, 4096), // Ensure that image data is page aligned at beginning and end
+            image_shadow: ImageAligned::new(w, h, 4096), // Ensure that image data is page aligned at beginning and end
             title_image: Image::new(0, 0),
             title_image_unfocused: Image::new(0, 0),
             events: VecDeque::new(),
             notified_read: false,
-            //TODO: implement better clipboard mechanism
-            clipboard_seek: 0,
             mouse_cursor: true,
             mouse_grab: false,
             mouse_relative: false,
@@ -96,12 +95,27 @@ impl Window {
         }
     }
 
-    pub fn width(&self) -> i32 {
+    pub fn width(&self) -> u32 {
+        self.w
+    }
+
+    pub fn height(&self) -> u32 {
+        self.h
+    }
+
+    pub fn image_width(&self) -> u32 {
         self.image.width()
     }
 
-    pub fn height(&self) -> i32 {
+    pub fn image_height(&self) -> u32 {
         self.image.height()
+    }
+    pub fn iwidth(&self) -> i32 {
+        self.w as i32
+    }
+
+    pub fn iheight(&self) -> i32 {
+        self.h as i32
     }
 
     pub fn rect(&self) -> Rect {
@@ -112,100 +126,70 @@ impl Window {
         }
     }
 
+    pub fn image_rect(&self) -> Rect {
+        if self.hidden {
+            Rect::new(0, 0, 0, 0)
+        } else {
+            Rect::new(0, 0, self.image.width(), self.image.height())
+        }
+    }
+
     pub fn title_rect(&self) -> Rect {
         if self.borderless || self.hidden {
             Rect::new(self.x, self.y, 0, 0)
         } else {
-            Rect::new(
-                self.x,
-                self.y - TITLE_HEIGHT * self.scale,
-                self.width(),
-                TITLE_HEIGHT * self.scale,
-            )
+            self.rect()
+                .edge(0, TITLE_HEIGHT * self.scale, RectEdge::Top)
         }
     }
 
     pub fn cascade_rect(&self) -> Rect {
-        let title_rect = self.title_rect();
-        Rect::new(title_rect.left(), title_rect.top(), 32, 32)
+        self.title_rect().resize(32, 32, RectAlignment::TopLeft)
     }
 
-    pub fn bottom_border_rect(&self) -> Rect {
+    pub fn border_rect(&self, edge: RectEdge) -> Rect {
         if self.resizable {
-            Rect::new(self.x, self.y + self.height(), self.width(), 8 * self.scale)
+            self.rect().edge(0, BORDER_WIDTH * self.scale, edge)
         } else {
-            Rect::new(-1, -1, 0, 0)
+            Rect::default()
         }
     }
 
-    pub fn bottom_left_border_rect(&self) -> Rect {
-        if self.resizable {
-            let size = CORNER_RESIZE_SIZE * self.scale;
-            Rect::new(
-                self.x - size / 2,
-                self.y + self.height() - size / 2,
-                size,
-                size,
-            )
-        } else {
-            Rect::new(-1, -1, 0, 0)
+    pub fn bottom_corner_rect(&self, edge: RectEdge) -> Rect {
+        if !self.resizable {
+            return Rect::default();
         }
-    }
 
-    pub fn bottom_right_border_rect(&self) -> Rect {
-        if self.resizable {
-            let size = CORNER_RESIZE_SIZE * self.scale;
-            Rect::new(
-                self.x + self.width() - size / 2,
-                self.y + self.height() - size / 2,
-                size,
-                size,
-            )
-        } else {
-            Rect::new(-1, -1, 0, 0)
-        }
-    }
+        let size = CORNER_RESIZE_SIZE * self.scale;
+        let rect = self.rect();
 
-    pub fn left_border_rect(&self) -> Rect {
-        if self.resizable {
-            Rect::new(
-                self.x - 8 * self.scale,
-                self.y,
-                8 * self.scale,
-                self.height(),
-            )
-        } else {
-            Rect::new(-1, -1, 0, 0)
-        }
-    }
+        let x = match edge {
+            RectEdge::Left => rect.left().saturating_sub_unsigned(size / 2),
+            RectEdge::Right => rect.right().saturating_sub_unsigned(size / 2),
+            _ => return Rect::default(),
+        };
 
-    pub fn right_border_rect(&self) -> Rect {
-        if self.resizable {
-            Rect::new(self.x + self.width(), self.y, 8 * self.scale, self.height())
-        } else {
-            Rect::new(-1, -1, 0, 0)
-        }
+        let y = rect.bottom().saturating_sub_unsigned(size / 2);
+
+        Rect::new(x, y, size, size)
     }
 
     pub fn max_contains(&self, x: i32, y: i32) -> bool {
-        !self.borderless
-            && x >= max(
-                self.x + 6 * self.scale,
-                self.x + self.width() - 36 * self.scale,
-            )
-            && y >= self.y - TITLE_HEIGHT * self.scale
-            && x < self.x + self.width() - 18 * self.scale
-            && y < self.y
+        !self.borderless && self.btn_contains(x, y, 2)
     }
 
     pub fn close_contains(&self, x: i32, y: i32) -> bool {
-        !self.borderless
-            && x >= max(
-                self.x + 6 * self.scale,
-                self.x + self.width() - 18 * self.scale,
-            )
-            && y >= self.y - TITLE_HEIGHT * self.scale
-            && x < self.x + self.width()
+        !self.borderless && self.btn_contains(x, y, 1)
+    }
+
+    fn btn_contains(&self, x: i32, y: i32, nth: u32) -> bool {
+        x >= self.x.saturating_add_unsigned(max(
+            6 * self.scale,
+            self.width().saturating_sub(18 * nth * self.scale),
+        )) && y >= self.y.saturating_sub_unsigned(TITLE_HEIGHT * self.scale)
+            && x < self
+                .x
+                .saturating_add_unsigned(self.width().saturating_sub(18 * (nth - 1) * self.scale))
             && y < self.y
     }
 
@@ -223,6 +207,7 @@ impl Window {
         let title_rect = self.title_rect();
         let title_intersect = rect.intersection(&title_rect);
         if !title_intersect.is_empty() {
+            let scale = self.scale as i32;
             display.rect(
                 &title_intersect,
                 if focused {
@@ -232,11 +217,8 @@ impl Window {
                 },
             );
 
-            let mut x = self.x + 6 * self.scale;
-            let w = max(
-                self.x + 6 * self.scale,
-                self.x + self.width() - 18 * self.scale,
-            ) - x;
+            let mut x = self.x + 6 * scale;
+            let w = max(self.x + 6 * scale, self.x + self.iwidth() - 18 * scale) - x;
             if w > 0 {
                 let title_image = if focused {
                     &self.title_image
@@ -245,58 +227,52 @@ impl Window {
                 };
                 let image_rect = Rect::new(
                     x,
-                    title_rect.top() + 6 * self.scale,
-                    min(w, title_image.width()),
+                    title_rect.top() + 6 * scale,
+                    min(w as u32, title_image.width()),
                     title_image.height(),
                 );
                 let image_intersect = rect.intersection(&image_rect);
                 if !image_intersect.is_empty() {
-                    display.roi_mut(&image_intersect).blend(
-                        &title_image
-                            .roi(&image_intersect.offset(-image_rect.left(), -image_rect.top())),
-                    );
+                    display
+                        .roi_mut(&image_intersect)
+                        .blend(&title_image.roi(
+                            &image_intersect.translate(-image_rect.left(), -image_rect.top()),
+                        ));
                 }
             }
 
             if self.resizable {
-                x = max(self.x + 6, self.x + self.width() - 36 * self.scale);
-                if x + 36 * self.scale <= self.x + self.width() {
+                x = max(self.x + 6, self.x + self.iwidth() - 36 * scale);
+                if x + 36 * scale <= self.x + self.iwidth() {
                     let image_rect = Rect::new(
                         x,
-                        title_rect.top() + 7 * self.scale,
+                        title_rect.top() + 7 * scale,
                         window_max.width(),
                         window_max.height(),
                     );
                     let image_intersect = rect.intersection(&image_rect);
                     if !image_intersect.is_empty() {
-                        display.roi_mut(&image_intersect).blend(
-                            &window_max.roi(
-                                &image_intersect.offset(-image_rect.left(), -image_rect.top()),
-                            ),
-                        );
+                        display.roi_mut(&image_intersect).blend(&window_max.roi(
+                            &image_intersect.translate(-image_rect.left(), -image_rect.top()),
+                        ));
                     }
                 }
             }
 
             if !self.unclosable {
-                x = max(
-                    self.x + 6 * self.scale,
-                    self.x + self.width() - 18 * self.scale,
-                );
-                if x + 18 * self.scale <= self.x + self.width() {
+                x = max(self.x + 6 * scale, self.x + self.iwidth() - 18 * scale);
+                if x + 18 * scale <= self.x + self.iwidth() {
                     let image_rect = Rect::new(
                         x,
-                        title_rect.top() + 7 * self.scale,
+                        title_rect.top() + 7 * scale as i32,
                         window_close.width(),
                         window_close.height(),
                     );
                     let image_intersect = rect.intersection(&image_rect);
                     if !image_intersect.is_empty() {
-                        display.roi_mut(&image_intersect).blend(
-                            &window_close.roi(
-                                &image_intersect.offset(-image_rect.left(), -image_rect.top()),
-                            ),
-                        );
+                        display.roi_mut(&image_intersect).blend(&window_close.roi(
+                            &image_intersect.translate(-image_rect.left(), -image_rect.top()),
+                        ));
                     }
                 }
             }
@@ -307,20 +283,79 @@ impl Window {
         let self_rect = self.rect();
         let intersect = self_rect.intersection(rect);
         if !intersect.is_empty() {
-            if self.transparent {
-                display.roi_mut(&intersect).blend(
-                    &self
-                        .image
-                        .roi(&intersect.offset(-self_rect.left(), -self_rect.top())),
-                );
-            } else {
-                display.roi_mut(&intersect).blit(
-                    &self
-                        .image
-                        .roi(&intersect.offset(-self_rect.left(), -self_rect.top())),
+            let window_rect = intersect.translate(-self_rect.left(), -self_rect.top());
+            let image_rect = window_rect.intersection(&self.image_rect());
+
+            if image_rect.right() < window_rect.right() {
+                display.rect(
+                    &intersect.edge(window_rect.width() - image_rect.width(), 0, RectEdge::Right),
+                    Color::BLACK,
                 );
             }
+            if image_rect.bottom() < window_rect.bottom() {
+                display.rect(
+                    &intersect.edge(
+                        window_rect.height() - image_rect.height(),
+                        0,
+                        RectEdge::Bottom,
+                    ),
+                    Color::BLACK,
+                );
+            }
+            if self.transparent {
+                // using "image_shadow" which is copied from "handle_window_sync"
+                display
+                    .roi_mut(&intersect)
+                    .blend(&self.image_shadow.roi(&image_rect));
+            } else {
+                display
+                    .roi_mut(&intersect)
+                    .blit(&self.image.roi(&image_rect));
+            }
         }
+    }
+
+    /// Copies window public image into backbuffer to avoid flickering without V-Sync
+    pub fn handle_window_sync(&mut self, damages: &Option<Vec<Rect>>) {
+        // TODO: Avoid us having us to copy into backbuffer by introducing new flags:
+        // - ORBITAL_DOUBLE_BUFFER: use bit flip between using image_shadow and image buffer.
+        // - ORBITAL_LIVE_BUFFER: the window promised to us to directly use its image buffer.
+        // Right now, we do copy into backbuffer only in transparent window as
+        // the issue is coming from softbuffer & iced_wgpu that mutates the main buffer
+        // and causes flickering. In theory ORBITAL_DOUBLE_BUFFER should works for iced_wgpu
+        // because it is always doing full redraw, while softbuffer alone may not.
+        if !self.transparent {
+            return;
+        }
+
+        if let Some(damages) = damages {
+            for damage in damages {
+                self.image_shadow
+                    .roi_mut(damage)
+                    .blit(&self.image.roi(damage));
+            }
+        } else {
+            let rect = self.image_rect();
+            self.image_shadow
+                .roi_mut(&rect)
+                .blit(&self.image.roi(&rect));
+        }
+    }
+
+    pub fn send_resize_event(&mut self, w: u32, h: u32) {
+        // if this fail, it means resize event is underway, don't send again
+        if self.w == self.image.width() && self.h == self.image.height() {
+            self.resizing = true;
+            self.event(
+                orbclient::ResizeEvent {
+                    height: h,
+                    width: w,
+                }
+                .to_event(),
+            );
+        }
+        self.w = w;
+        self.h = h;
     }
 
     pub fn event(&mut self, event: Event) {
@@ -332,7 +367,8 @@ impl Window {
                     orbclient::EVENT_MOUSE
                     | orbclient::EVENT_MOVE
                     | orbclient::EVENT_RESIZE
-                    | orbclient::EVENT_SCREEN => {
+                    | orbclient::EVENT_SCREEN
+                    | orbclient::EVENT_SCALE => {
                         *last_event = event;
                         return;
                     }
@@ -367,43 +403,42 @@ impl Window {
     }
 
     pub fn properties(&self) -> Properties<'_> {
-        //TODO: avoid allocation
-        let mut flags = String::with_capacity(9);
+        let mut flags = WindowFlags::default();
         if self.asynchronous {
-            flags.push(ORBITAL_FLAG_ASYNC);
+            flags.push(WindowFlag::Async);
         }
         if self.borderless {
-            flags.push(ORBITAL_FLAG_BORDERLESS);
+            flags.push(WindowFlag::Borderless);
         }
         if self.hidden {
-            flags.push(ORBITAL_FLAG_HIDDEN);
+            flags.push(WindowFlag::Hidden);
         }
         if let Some((_, position)) = &self.restore {
-            flags.push(ORBITAL_FLAG_MAXIMIZED);
+            flags.push(WindowFlag::Maximized);
             if matches!(position, TilePosition::FullScreen) {
-                flags.push(ORBITAL_FLAG_FULLSCREEN);
+                flags.push(WindowFlag::Fullscreen);
             }
         }
         if self.resizable {
-            flags.push(ORBITAL_FLAG_RESIZABLE);
+            flags.push(WindowFlag::Resizable);
         }
         if self.transparent {
-            flags.push(ORBITAL_FLAG_TRANSPARENT);
+            flags.push(WindowFlag::Transparent);
         }
         if self.unclosable {
-            flags.push(ORBITAL_FLAG_UNCLOSABLE);
+            flags.push(WindowFlag::Unclosable);
         }
         match self.zorder {
-            WindowZOrder::Back => flags.push(ORBITAL_FLAG_BACK),
+            WindowZOrder::Back => flags.push(WindowFlag::Back),
             WindowZOrder::Normal => {}
-            WindowZOrder::Front => flags.push(ORBITAL_FLAG_FRONT),
+            WindowZOrder::Front => flags.push(WindowFlag::Front),
         }
         Properties {
             flags,
             x: self.x,
             y: self.y,
-            width: self.width(),
-            height: self.height(),
+            width: self.image.width(),
+            height: self.image.height(),
             title: &self.title,
         }
     }
@@ -416,60 +451,56 @@ impl Window {
 
         let color_blank = Color::rgba(0, 0, 0, 0);
 
-        self.title_image = Image::from_color(
-            title_render.width() as i32,
-            title_render.height() as i32,
-            color_blank,
-        );
+        self.title_image =
+            Image::from_color(title_render.width(), title_render.height(), color_blank);
         self.title_image.mode().set(orbclient::Mode::Overwrite);
         title_render.draw(&mut self.title_image, 0, 0, text_highlight_color.into());
 
-        self.title_image_unfocused = Image::from_color(
-            title_render.width() as i32,
-            title_render.height() as i32,
-            color_blank,
-        );
+        self.title_image_unfocused =
+            Image::from_color(title_render.width(), title_render.height(), color_blank);
         self.title_image_unfocused
             .mode()
             .set(orbclient::Mode::Overwrite);
         title_render.draw(&mut self.title_image_unfocused, 0, 0, text_color.into());
     }
 
-    pub fn set_flag(&mut self, flag: char, value: bool) {
+    pub fn set_flag(&mut self, flag: WindowFlag, value: bool) {
         match flag {
-            ORBITAL_FLAG_ASYNC => self.asynchronous = value,
-            ORBITAL_FLAG_BACK => {
+            WindowFlag::Async => self.asynchronous = value,
+            WindowFlag::Back => {
                 self.zorder = if value {
                     WindowZOrder::Back
                 } else {
                     WindowZOrder::Normal
                 }
             }
-            ORBITAL_FLAG_FRONT => {
+            WindowFlag::Front => {
                 self.zorder = if value {
                     WindowZOrder::Front
                 } else {
                     WindowZOrder::Normal
                 }
             }
-            ORBITAL_FLAG_HIDDEN => self.hidden = value,
-            ORBITAL_FLAG_BORDERLESS => self.borderless = value,
-            ORBITAL_FLAG_RESIZABLE => self.resizable = value,
-            ORBITAL_FLAG_TRANSPARENT => self.transparent = value,
-            ORBITAL_FLAG_UNCLOSABLE => self.unclosable = value,
+            WindowFlag::Hidden => self.hidden = value,
+            WindowFlag::Borderless => self.borderless = value,
+            WindowFlag::Resizable => self.resizable = value,
+            WindowFlag::Transparent => self.transparent = value,
+            WindowFlag::Scalable => self.scalable = value,
+            WindowFlag::Unclosable => self.unclosable = value,
             _ => {
                 log::warn!("unknown window flag {:?}", flag);
             }
         }
     }
 
-    pub fn set_size(&mut self, w: i32, h: i32) {
+    pub fn set_size(&mut self, w: u32, h: u32) {
         if self.maps > 0 {
             log::warn!("resized while {} mapping(s) still held", self.maps);
         }
 
         //TODO: Invalidate old mappings
         let mut new_image = ImageAligned::new(w, h, 4096);
+        let mut new_image_shadow = ImageAligned::new(w, h, 4096);
         let new_rect = Rect::new(0, 0, w, h);
 
         let rect = Rect::new(0, 0, self.image.width(), self.image.height());
@@ -478,9 +509,20 @@ impl Window {
             new_image
                 .roi_mut(&intersect)
                 .blit(&self.image.roi(&intersect));
+            new_image_shadow
+                .roi_mut(&intersect)
+                .blit(&self.image_shadow.roi(&intersect));
         }
 
         self.image = new_image;
+        self.image_shadow = new_image_shadow;
+
+        // if window is resizing, caller must send resize event to avoid
+        // this being conflicted with user manually resizing the window
+        if !self.resizing {
+            self.w = w;
+            self.h = h;
+        }
     }
 }
 

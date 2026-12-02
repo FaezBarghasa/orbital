@@ -9,23 +9,33 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-redox-log = "0.1"
-log = "0.4.33"
-orbclient = "0.4"
-orbfont = "0.4.0"
-redox_syscall = { version = "0.9.0", features = ["std"] }
-redox-scheme = "0.11"
+drm = "0.15"
+drm-ffi = "0.9.1"
+graphics-ipc = { git = "https://gitlab.redox-os.org/redox-os/base.git" }
+inputd = { git = "https://gitlab.redox-os.org/redox-os/base.git" }
+log = "0.4.14"
+orbclient = { version = "0.4.4", features = ["image"] }
+orbfont = "0.4"
+redox-log = { git = "https://gitlab.redox-os.org/redox-os/redox-log.git" }
+redox_syscall = { version = "0.9.0",  features = ["std"] }
+redox-scheme = "0.11.2"
+libredox = "0.1.18"
+plain = "0.2"
 serde = "1"
 serde_derive = "1"
-thiserror = "2.0.18"
-toml = "1.1.2"
-libc = "0.2.186"
-orbimage = "0.1"
+thiserror = "2.0.12"
+toml = "0.7"
 # Downgrade due to improper x86 CPU feature detection
-ab_glyph_rasterizer = "0.1.10"
-libredox = "0.1.18"
-redox_event = { version = "0.4" }
+ab_glyph_rasterizer = "=0.1.5"
+redox_event = "0.4.8"
+smithay = { version = "0.7.0", default-features = false, features = ["wayland_frontend"], optional = true }
 
-[patch.crates-io]
-orbimage = { path = "../orbimage" }
-orbclient = { git = "https://gitlab.redox-os.org/redox-os/orbclient.git" }
+[patch."crates-io" ]
+libc = { git = "https://github.com/redox-os/liblibc", branch = "redox-0.2.186" }
+
+[features]
+default = ["wayland"]
+wayland = ["smithay"]
+[patch."https://gitlab.redox-os.org/redox-os/base.git" ]
+#graphics-ipc = { path = "../../../core/base/source/drivers/graphics/graphics-ipc" }
+#inputd = { path = "../../../core/base/source/drivers/inputd" }

@@ -52,7 +52,7 @@ pub struct Config {
 }
 
 fn background_color_default() -> ConfigColor {
-    Color::rgb(0, 0, 0).into()
+    Color::BLACK.into()
 }
 fn bar_color_default() -> ConfigColor {
     Color::rgba(0x1B, 0x1B, 0x1B, 224).into()
@@ -134,7 +134,7 @@ impl Config {
 
 #[cfg(test)]
 mod test {
-    use crate::config::{background_color_default, text_highlight_color_default, Config};
+    use crate::config::{Config, background_color_default, text_highlight_color_default};
 
     #[test]
     fn non_existent_config_file() {
